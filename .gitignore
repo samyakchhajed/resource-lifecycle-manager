@@ -1,0 +1,17 @@
+python/build
+terraform/.terraform/
+terraform/build/
+__pycache__/
+*.py[cod]
+resource_lifecycle_manager.egg-info/
+backend.hcl
+.env*
+*.auto.tfvars
+*.tfstate
+*.auto.tfvars.json
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+crash.log
+crash.*.log
+*.txt

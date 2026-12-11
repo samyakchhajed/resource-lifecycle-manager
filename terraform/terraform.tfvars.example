@@ -1,0 +1,11 @@
+lambda_package_path               = "build/rlm-lambda.zip"
+schedule_expression               = "rate(1 day)"
+manager_mode                      = "AUDIT_ONLY"
+grace_period_hours                = 12
+max_actions_per_run               = 5
+missed_run_alarm_period_seconds   = 86400
+log_retention_days                = 30
+enable_ec2_stop_actions           = false
+enable_ecs_stop_actions           = false
+# Required: use the manually created bucket name from backend.hcl.
+terraform_state_bucket_name     = ""
