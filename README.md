@@ -1,69 +1,66 @@
 # Resource Lifecycle Manager
 
-A serverless resource lifecycle inventory and audit manager deployed in AWS Mumbai (`ap-south-1`). The system uses a Python Lambda for orchestration, Resource Explorer for broad metadata discovery, a DynamoDB catalog to select resource types for detailed checks, and SNS for notifications. Resource actions are limited to explicitly enabled, reversible EC2/ECS stop handlers; deletion is not supported.
+A serverless AWS resource governance and lifecycle platform built in Mumbai (`ap-south-1`). It uses **Resource Explorer discovery**, **DynamoDB-driven catalog and run state**, **SNS email reporting**, and reversible EC2/ECS lifecycle actions without deleting resources. For ECS services, it retrieves service tags through the ECS API when Resource Explorer omits them.
 
-> **Project Status (December 11, 2026):** The audit-mode stack has been applied. Two manual runs are documented in [DEVELOPMENT_AND_DEPLOYMENT.md](./DEVELOPMENT_AND_DEPLOYMENT.md): the initial run inventoried 72 resources without detailed checks; the follow-up discovered 75 resources, checked an untagged EC2 instance, and reported `missing_expiry`. Both runs made zero action attempts. SNS delivery and both CloudWatch alarms were verified. Scheduled-run verification and end-to-end action-handler tests remain outstanding, and enforcement remains disabled.
+> **Project Status (December 11, 2026):** The planned project scope is complete. The deployed Lambda reports `ENFORCE` with a one-hour grace period. Disposable-resource tests confirmed that EC2 stopped and the ECS service scaled to zero. EventBridge trigger metrics were also observed.
 
-## Safety and Deployment Scope
+---
 
-- Deployment region: Mumbai (`ap-south-1`).
-- Initial mode: `AUDIT_ONLY`.
-- The catalog seeds EC2 instances and ECS services for detailed checks, with their action switches disabled.
-- EC2/ECS stop permissions are granted only when their per-type action variables are enabled after testing and the global mode is `ENFORCE`.
-- The project state bucket is created manually and added to the protected-resource list.
-- Project resources use `project=resource-lifecycle-manager` and `expiry=never`.
-- Do not commit credentials, Terraform state/plans, local variable files, or unredacted AWS identifiers.
+## Architecture Overview
 
-## Scheduled Execution
+```text
+TRIGGER:
+  Amazon EventBridge (rlm-schedule, rate(1 day))
+         │
+         ▼
+CONTROL-PLANE (DISCOVERY, EVALUATION & STATE):
+  AWS Lambda (rlm-manager, Python)
+         │
+         ├──► AWS Resource Explorer (rlm-mumbai-view) ──► Discovers Mumbai resources
+         │
+         ├──► Amazon DynamoDB (rlm-catalog & rlm-state) ──► Catalog rules & run lease
+         │
+         └──► Amazon SNS (rlm-notifications) ──► Email findings & run reports
 
-The Terraform default is EventBridge `rate(1 day)`, which runs every 24 hours rather than at a selected local time. The missed-run alarm defaults to a matching 24-hour period. To use a fixed local execution time, set `schedule_expression` to a cron expression and convert the desired Mumbai time to UTC; scheduled EventBridge rules use UTC.
+OBSERVABILITY:
+  CloudWatch Logs (/aws/lambda/rlm-manager) & Alarms (rlm-lambda-errors, rlm-missed-run)
+```
 
-## Repository Structure
+The scheduled EventBridge rule invokes a single Python Lambda (`rlm-manager`), which reads its resource-type catalog and run state from DynamoDB, discovers resources through Resource Explorer, and publishes reports through SNS. Terraform manages the application infrastructure; the S3 state bucket is created separately and uses S3-native state locking.
 
-- `python/` — Lambda package source and local unit tests.
+---
+
+## Core Capabilities & Engineering Highlights
+
+- **Resource Explorer Discovery:** Discovers supported AWS resources in Mumbai (`ap-south-1`) through the `rlm-mumbai-view` Resource Explorer view.
+- **Catalog-Driven Evaluation:** Summarizes all discovered resource types and performs detailed expiry and age checks only for catalog-enabled types in `rlm-catalog`.
+- **ECS Tag Fallback:** Reads ECS service tags through `ecs:ListTagsForResource` when Resource Explorer does not return them.
+- **Structured Reporting & Observability:** Reports findings and run failures through structured CloudWatch Logs (`/aws/lambda/rlm-manager`) and SNS email notifications (`rlm-notifications`), monitored by `rlm-lambda-errors` and `rlm-missed-run` alarms.
+- **Default Enforcement for Supported Types:** Terraform defaults to `ENFORCE` and enables the EC2 stop and ECS scale-to-zero handlers. `AUDIT_ONLY` remains available as an explicit override.
+- **Runtime Safety Gates:** Actions require a confirmed actionable finding, a successful SNS warning publish, the one-hour grace period, a later run, a complete inventory, protection checks, and an available per-run action-limit allowance.
+- **Reversible Actions Only:** EC2 instances can be stopped and ECS services scaled to zero. No delete actions are implemented.
+
+---
+
+## Verified Results & Current Scope
+
+| Run | Result |
+|---|---|
+| **Initial manual run** | Discovered 72 resources; no configured types were checked and no findings were produced. |
+| **Untagged EC2 test** | Discovered 75 resources, checked one EC2 instance, and reported `missing_expiry`. The email arrived; no action was attempted. |
+| **Enforcement-mode checks** | Discovered 81 resources and checked the EC2 instance and ECS service. The first run reported ECS tag visibility as unknown; after the ECS tag-lookup update, both resources reported `missing_expiry`. Both runs attempted zero actions because the grace period had not elapsed. |
+| **One-hour enforcement test** | EC2 stopped after the warning grace. In a subsequent test, the ECS service successfully scaled to zero. |
+
+- **Verified:** Inventory discovery, EC2 and ECS expiry checks, ECS tag fallback, the one-hour grace period, both live lifecycle actions, EventBridge trigger metrics, SNS email delivery, and both CloudWatch alarms.
+- **Completion:** Both supported action handlers have been tested with disposable resources. The project is complete for its current Mumbai-only scope.
+
+Evidence: [enforcement run CloudWatch log](./screenshots/enforcement-run-cloudwatch-log.png) and [enforcement action-result email](./screenshots/enforcement-run-email-report.png). The ECS action was confirmed by the operator; no additional screenshot was taken.
+
+---
+
+## Project Files
+
+- `python/` — Lambda source and unit tests.
 - `terraform/` — AWS infrastructure configuration.
-- `DEVELOPMENT_AND_DEPLOYMENT.md` — deployment history, verification, and current status.
-- `DESIGN_DECISIONS.md` — confirmed architecture and safety decisions.
-
-## Build the Lambda Deployment Package
-
-From the project root in PowerShell:
-
-```powershell
-if (Test-Path .\terraform\build\package) { Remove-Item -Recurse -Force .\terraform\build\package }
-New-Item -ItemType Directory -Force .\terraform\build\package | Out-Null
-py -m pip install --no-compile --target .\terraform\build\package .\python
-Compress-Archive -Path .\terraform\build\package\* -DestinationPath .\terraform\build\rlm-lambda.zip -Force
-```
-
-The package directory is cleaned before each build so removed modules cannot remain in the ZIP. The ZIP is a local deployment artifact and is ignored by Git.
-
-## Configure and Validate Terraform
-
-First create the S3 state bucket manually, with public access blocked, encryption, and versioning enabled. Then, from `terraform\`:
-
-1. Copy `backend.hcl.example` to `backend.hcl` and set the real bucket name.
-2. Copy `terraform.tfvars.example` to `terraform.tfvars`. Set `terraform_state_bucket_name` to the same bucket and review the schedule, grace period, action cap, and alarm period.
-3. Run:
-
-```powershell
-terraform fmt -recursive
-terraform init -backend-config=backend.hcl
-terraform validate
-terraform plan -out=rlm.tfplan
-```
-
-Review the plan before applying. `backend.hcl` supplies the manually created bucket because Terraform backend settings cannot use ordinary Terraform variables. `terraform.tfvars` supplies this deployment's inputs. Their `.example` files are safe templates; the real local files are ignored by Git.
-
-The committed `.terraform.lock.hcl` pins the AWS provider version and checksums so future initializations use a consistent provider build. The `.terraform\` directory is generated locally by `terraform init`; it contains the downloaded provider executable and its license, is ignored by Git, and is not project source.
-
-Terraform uses S3-native lock files. It does not create a DynamoDB lock table or the backend bucket. The SNS topic is created by Terraform, but the email subscription and confirmation are manual.
-
-## Outstanding Verification and Operational Steps
-
-1. Keep the manager in `AUDIT_ONLY` while confirming a scheduled run, its completed-run metric, logs, and alarms. The SNS subscription and manual notification path are already confirmed.
-2. Verify the seeded EC2/ECS detailed checks and add only other reviewed types to `rlm-catalog`.
-3. Test supported types and stop handlers using disposable resources before enabling enforcement.
-4. After the corresponding disposable-resource action test passes, set `manager_mode="ENFORCE"` and enable the tested type with `enable_ec2_stop_actions=true` or `enable_ecs_stop_actions=true`. This enables the matching catalog action and IAM permissions; eligible stops then run automatically on scheduled invocations.
-
-If the EventBridge schedule changes, adjust `missed_run_alarm_period_seconds` to match. Keep screenshots and repository evidence free of account IDs, ARNs, resource IDs, and personal identifiers.
+- [DEVELOPMENT_AND_DEPLOYMENT.md](./DEVELOPMENT_AND_DEPLOYMENT.md) — build, deployment, and verification record.
+- [DESIGN_DECISIONS.md](./DESIGN_DECISIONS.md) — selected and rejected design choices.

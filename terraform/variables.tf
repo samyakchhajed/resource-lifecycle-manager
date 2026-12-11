@@ -5,15 +5,15 @@ variable "lambda_package_path" {
 }
 
 variable "schedule_expression" {
-  description = "EventBridge schedule expression for the audit run."
+  description = "EventBridge schedule expression for each lifecycle run."
   type        = string
   default     = "rate(1 day)"
 }
 
 variable "manager_mode" {
-  description = "Global enforcement mode. Keep AUDIT_ONLY until the audit and bait tests pass."
+  description = "Global enforcement mode. Defaults to ENFORCE; use AUDIT_ONLY to suppress actions."
   type        = string
-  default     = "AUDIT_ONLY"
+  default     = "ENFORCE"
 
   validation {
     condition     = contains(["AUDIT_ONLY", "ENFORCE"], var.manager_mode)
@@ -22,9 +22,9 @@ variable "manager_mode" {
 }
 
 variable "grace_period_hours" {
-  description = "Positive grace period required by the Lambda before any eligible stop."
+  description = "Whole-hour warning grace period required before an eligible stop."
   type        = number
-  default     = 12
+  default     = 1
 
   validation {
     condition     = var.grace_period_hours >= 1 && floor(var.grace_period_hours) == var.grace_period_hours
@@ -66,9 +66,9 @@ variable "log_retention_days" {
 }
 
 variable "enable_ec2_stop_actions" {
-  description = "Enable the EC2 catalog action and its IAM permissions. Requires ENFORCE after EC2 bait tests."
+  description = "Enable the EC2 catalog action and its IAM permissions."
   type        = bool
-  default     = false
+  default     = true
 
   validation {
     condition     = !var.enable_ec2_stop_actions || var.manager_mode == "ENFORCE"
@@ -77,9 +77,9 @@ variable "enable_ec2_stop_actions" {
 }
 
 variable "enable_ecs_stop_actions" {
-  description = "Enable the ECS catalog action and its IAM permissions. Requires ENFORCE after ECS bait tests."
+  description = "Enable the ECS catalog action and its IAM permissions."
   type        = bool
-  default     = false
+  default     = true
 
   validation {
     condition     = !var.enable_ecs_stop_actions || var.manager_mode == "ENFORCE"

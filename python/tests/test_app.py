@@ -180,6 +180,55 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(state.items[ARN]["pending_action"]["status"], "completed")
         self.assertEqual(notifier.reports[-1]["status"], "action results")
 
+    def test_reads_ecs_service_tags_when_resource_explorer_omits_them(self) -> None:
+        ecs_arn = "arn:aws:ecs:ap-south-1:123456789012:service/test-cluster/test-service"
+        records = []
+        tag_reads = []
+
+        class ECSExplorer:
+            def discover(self):
+                return DiscoveryResult((
+                    Resource(ecs_arn, "ecs:service", "ap-south-1", "ecs", None),
+                ), complete=True, pages=1)
+
+        class ECSCatalog(FakeCatalog):
+            def load_items(self):
+                items = [{
+                    "config_key": "GLOBAL",
+                    "mode": "ENFORCE",
+                    "grace_period_hours": 24,
+                    "max_actions_per_run": 3,
+                    "protected_resource_arns": ["arn:protected:manager"],
+                }]
+                items.append({
+                    "config_key": "TYPE#ecs:service",
+                    "enabled": True,
+                    "action_handler": "ecs-scale-to-zero",
+                    "actions_enabled": True,
+                })
+                return items
+
+        def read_ecs_tags(resource_arn):
+            tag_reads.append(resource_arn)
+            return {"expiry": "2026-12-01"}
+
+        dependencies = Dependencies(
+            explorer=ECSExplorer(),
+            catalog=ECSCatalog(),
+            state=FakeState(),
+            log=records.append,
+            notifier=FakeNotifier(),
+            ecs_tag_reader=read_ecs_tags,
+        )
+
+        result = run_once(dependencies, now=NOW, run_id="ecs-tag-fallback")
+
+        findings = [record for record in records if record["event"] == "finding"]
+        self.assertEqual(tag_reads, [ecs_arn])
+        self.assertEqual([finding["finding"] for finding in findings], ["expired"])
+        self.assertEqual(result["findings_count"], 1)
+        self.assertEqual(result["actions_attempted"], 0)
+
     def test_notification_failure_prevents_enforcement(self) -> None:
         action_runner = FakeActionRunner()
         dependencies = Dependencies(

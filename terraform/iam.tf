@@ -71,12 +71,18 @@ data "aws_iam_policy_document" "manager" {
     }
   }
 
+  statement {
+    sid       = "ReadEcsServiceTagsInMumbai"
+    actions   = ["ecs:ListTagsForResource"]
+    resources = ["arn:aws:ecs:ap-south-1:*:service/*/*"]
+  }
+
   dynamic "statement" {
     for_each = var.enable_ecs_stop_actions ? [true] : []
 
     content {
-      sid       = "ManageEcsServicesInMumbai"
-      actions   = ["ecs:ListTagsForResource", "ecs:UpdateService"]
+      sid       = "ScaleEcsServicesInMumbai"
+      actions   = ["ecs:UpdateService"]
       resources = ["arn:aws:ecs:ap-south-1:*:service/*/*"]
     }
   }

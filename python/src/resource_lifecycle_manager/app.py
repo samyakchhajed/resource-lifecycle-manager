@@ -32,6 +32,7 @@ class Dependencies:
     notifier: Any | None = None
     action_runner: ActionRunner | None = None
     run_lock: Any | None = None
+    ecs_tag_reader: Callable[[str], Mapping[str, str] | None] | None = None
 
 
 def run_once(
@@ -228,6 +229,25 @@ def _run(
         if not protection_config_valid:
             protection_config_skip_count += 1
             continue
+
+        if (
+            resource.resource_type == "ecs:service"
+            and resource.tags is None
+            and dependencies.ecs_tag_reader is not None
+        ):
+            ecs_tags = dependencies.ecs_tag_reader(resource.arn)
+            if ecs_tags is not None and all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in ecs_tags.items()
+            ):
+                resource = replace(resource, tags=dict(ecs_tags))
+            else:
+                dependencies.log({
+                    "event": "tag lookup unavailable",
+                    "run_id": run_id,
+                    "resource_type": resource.resource_type,
+                    "reason": "invalid_tag_response",
+                })
 
         state = dependencies.state.get(resource.arn) or {}
         first_seen_at = _stored_datetime(state.get("first_seen_at"), now) or now
@@ -693,6 +713,7 @@ def _create_dependencies() -> Dependencies:
     action_client_config = Config(retries={"total_max_attempts": 1})
     ec2_client = boto3.client("ec2", region_name=region, config=action_client_config)
     ecs_client = boto3.client("ecs", region_name=region, config=action_client_config)
+    resource_actions = AWSResourceActions(ec2_client, ecs_client)
 
     return Dependencies(
         explorer=ResourceExplorer(explorer_client, view_arn),
@@ -700,10 +721,9 @@ def _create_dependencies() -> Dependencies:
         state=state_adapter,
         log=_write_json_log,
         notifier=SNSNotifier(sns_client, notification_topic_arn),
-        action_runner=ActionRunner(
-            AWSResourceActions(ec2_client, ecs_client),
-        ),
+        action_runner=ActionRunner(resource_actions),
         run_lock=state_adapter,
+        ecs_tag_reader=resource_actions.read_ecs_tags,
     )
 
 

@@ -70,9 +70,9 @@ This document records the confirmed architectural, safety, and engineering decis
 - **Rationale:** Broad metadata discovery makes newly appearing types visible while the catalog avoids irrelevant detailed checks and alert noise. DynamoDB entries can be updated without rebuilding the Lambda when generic tag/rule support is sufficient. Resource Explorer does not cover every possible AWS resource type, so the project will document coverage honestly.
 
 ### Decision: Start detailed checks with EC2 instances and ECS services
-- **Chosen:** Initially enable detailed catalog checks for `ec2:instance` and `ecs:service`. Keep their action switches disabled during the first audit deployment; other discovered types remain metadata-only until deliberately enabled.
-- **Rejected:** Enabling detailed checks or actions for every discovered type on the first deployment.
-- **Rationale:** These are the two resource types with implemented reversible stop-handler candidates. Starting with their detailed checks allows rule behavior to be audited without granting or exercising stop actions. Terraform seeds both entries with action switches disabled.
+- **Chosen:** Enable detailed catalog checks and their code-defined reversible handlers for `ec2:instance` and `ecs:service` by default. Keep other discovered types metadata-only unless deliberately configured.
+- **Rejected:** Leaving the two supported handlers disabled by default after selecting them as the project's initial lifecycle actions.
+- **Rationale:** The manager is intended to perform lifecycle actions, not remain a reporting-only tool. The handlers are limited to EC2 stop and ECS scale-to-zero; runtime checks still require valid tags and configuration, SNS-accepted warning, the one-hour grace period, a later run, complete inventory, protection checks, and the action cap.
 
 ### Decision: Catalog entries fail closed and cannot execute code
 - **Chosen:** Treat missing or invalid catalog entries as disabled. Catalog values may select only code-defined, tested action handler identifiers; unknown types and disabled types receive no per-resource checks, alerts, or actions.
@@ -80,9 +80,9 @@ This document records the confirmed architectural, safety, and engineering decis
 - **Rationale:** New types require deliberate opt-in, and configuration data must not expand the executable code or action surface.
 
 ### Decision: Use service APIs only for specific resource details
-- **Chosen:** Call service APIs when needed for tag data Resource Explorer does not expose, authoritative age, or a specifically supported action handler's pre-action and post-action checks.
+- **Chosen:** Read ECS service tags through `ecs:ListTagsForResource` when Resource Explorer omits them. Call other service APIs only for authoritative age or a specifically supported action handler's pre-action and post-action checks.
 - **Rejected:** Adding broad per-service discovery fallbacks for every unsupported type.
-- **Rationale:** Targeted calls fill specific information gaps and support safe action verification without expanding initial discovery into a large set of service integrations.
+- **Rationale:** ECS tag visibility is required to evaluate expiry rules; an unknown tag state must not be mistaken for an absent expiry. The targeted ECS lookup fills that gap without expanding initial discovery into a large set of service integrations.
 
 ### Decision: Age is independent of expiry
 - **Chosen:** For catalog-enabled types, use a reliable service creation time only when supported; otherwise use first-seen time and label it as an estimate. Apply age-based findings only when a threshold is configured for that type. Disabled and unconfigured types receive metadata summaries only.
@@ -108,20 +108,20 @@ This document records the confirmed architectural, safety, and engineering decis
 
 ## 4. Safety, Actions, and Failure Handling
 
-### Decision: Start in audit-only mode
-- **Chosen:** Start in `AUDIT_ONLY`; require global `ENFORCE`, per-type `actions_enabled=true`, a matching tested code-defined handler, valid protected-resource configuration, positive grace/action limits, a complete inventory, an SNS-accepted warning publish, and a later scheduled run before a stop action.
-- **Rejected:** Enabling cleanup actions globally before discovery and type-specific tests pass.
-- **Rationale:** Audit runs prove the findings and rules without changing resources. `AUDIT_ONLY` is an initial deployment stage, not a permanent manual-only action model.
+### Decision: Default to enforcement for the supported action types
+- **Chosen:** Default `manager_mode` to `ENFORCE` and enable the EC2 and ECS catalog actions and IAM permissions. An operator can explicitly set `AUDIT_ONLY` to suppress actions.
+- **Rejected:** Making audit-only mode and disabled action switches the default deployment configuration.
+- **Rationale:** The project is intended to perform useful lifecycle actions automatically. Enforcement is still gated per resource by valid configuration, protected-resource checks, actionable findings, a complete inventory, successful SNS warning publication, the full one-hour grace period, a later run, and the per-run action limit. The deployed Lambda reports `ENFORCE`; the earlier audit runs remain historical evidence.
 
 ### Decision: Run enabled stops automatically after all gates pass
-- **Chosen:** Once the deployment is deliberately switched to `ENFORCE`, the scheduled Lambda automatically executes eligible, explicitly enabled EC2/ECS stop handlers after the warning, grace, later-run, complete-inventory, protection, and per-run-limit checks pass.
-- **Rejected:** Requiring an operator to trigger each eligible stop manually.
-- **Rationale:** The manager's purpose includes automatic lifecycle enforcement. The staged audit and disposable-resource tests validate that behavior before enabling it.
+- **Chosen:** The scheduled Lambda automatically executes eligible EC2/ECS stop handlers when the default or explicitly selected mode is `ENFORCE`, the matching action is enabled, and all warning, grace, later-run, complete-inventory, protection, and per-run-limit checks pass.
+- **Rejected:** Requiring an operator to trigger each eligible stop manually or making the supported actions opt-in by default.
+- **Rationale:** Automatic lifecycle enforcement is the project's purpose. An operator may use `AUDIT_ONLY` when reviewing findings or testing the deployment.
 
-### Decision: Start grace only after SNS accepts the warning
-- **Chosen:** Use a 12-hour grace period. On first detection, the Lambda publishes the warning to SNS. Only if the SNS `Publish` call succeeds does it store the run timestamp as `notified_at`; that stored timestamp is the grace-period start used by the code. This confirms SNS accepted the message; it does not confirm that an email reached or was read from the recipient's inbox. Never stop in the warning run. A later scheduled run may consider the stop only when at least 12 hours have elapsed since the stored timestamp and every other action gate passes.
+### Decision: Start the one-hour grace period only after SNS accepts the warning
+- **Chosen:** Use a one-hour grace period. On first detection, the Lambda publishes the warning to SNS. Only if the SNS `Publish` call succeeds does it store the run timestamp as `notified_at`; that stored timestamp is the grace-period start used by the code. This confirms SNS accepted the message; it does not confirm that an email reached or was read from the recipient's inbox. Never stop in the warning run. A later scheduled run may consider the stop only when at least one hour has elapsed since the stored timestamp and every other action gate passes.
 - **Rejected:** Treating SNS `Publish` success as proof of email delivery, backdating grace to the tag's expiry instant, starting grace when SNS rejects the publish request, or stopping in the warning run.
-- **Rationale:** The grace clock has a precise, code-observable start time. If publishing fails, the finding is not marked notified and cannot pass the action gate. Before enabling enforcement, the operator must confirm the SNS email subscription and test that reports arrive. With the rolling 24-hour schedule, the next opportunity is the next scheduled invocation (roughly 24 hours later), not a timer firing exactly 12 hours after the warning. High cost does not bypass this gate.
+- **Rationale:** The grace clock has a precise, code-observable start time. If publishing fails, the finding is not marked notified and cannot pass the action gate. Before enabling enforcement, the operator must confirm the SNS email subscription and test that reports arrive. With the rolling 24-hour schedule, the next opportunity is the next scheduled invocation, not a timer firing exactly one hour after the warning. High cost does not bypass this gate.
 
 ### Decision: No delete actions
 - **Chosen:** The manager may read/check resources and perform explicitly enabled reversible stop actions. It must not issue delete actions against target resources.
@@ -131,7 +131,7 @@ This document records the confirmed architectural, safety, and engineering decis
 ### Decision: EC2 and ECS are tested stop-handler candidates
 - **Chosen:** Test EC2 instance stop and ECS service scale-to-zero as separate handlers. Keep Auto Scaling groups at desired capacity zero report-only.
 - **Rejected:** Scaling an Auto Scaling group to zero under the no-delete policy.
-- **Rationale:** EC2 stop preserves the instance, and ECS scale-to-zero preserves the service for later recovery. Scaling an Auto Scaling group down to zero terminates its member instances, so it is not a stop operation under this policy. See [AWS manual scaling documentation](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-scaling-manually.html).
+- **Rationale:** Disposable-resource tests confirmed that EC2 stop preserves the instance and ECS scale-to-zero preserves the service for later recovery. Scaling an Auto Scaling group down to zero terminates its member instances, so it is not a stop operation under this policy. See [AWS manual scaling documentation](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-scaling-manually.html).
 
 ### Decision: Bound the number of stops per run
 - **Chosen:** Set the initial maximum to five stop actions per run. If eligible actions exceed the cap, perform no stops in that run, report-only, and alert. Revisit the value after audit-mode results.

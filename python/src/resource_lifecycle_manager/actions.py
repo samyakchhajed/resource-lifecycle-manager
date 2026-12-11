@@ -44,6 +44,11 @@ class AWSResourceActions:
         self._ec2 = ec2_client
         self._ecs = ecs_client
 
+    def read_ecs_tags(self, resource_arn: str) -> dict[str, str] | None:
+        _ecs_service_parts(resource_arn)
+        response = self._ecs.list_tags_for_resource(resourceArn=resource_arn)
+        return _service_tags(response.get("tags"))
+
     def inspect(self, handler: str, resource_arn: str) -> dict[str, Any]:
         if handler == "ec2-stop":
             instance_id = _ec2_instance_id(resource_arn)
@@ -79,12 +84,11 @@ class AWSResourceActions:
             status = service.get("status")
             if type(desired_count) is not int or not isinstance(status, str):
                 raise ValueError("ECS pre-action check returned invalid service state")
-            tag_response = self._ecs.list_tags_for_resource(resourceArn=resource_arn)
             return {
                 "status": status.lower(),
                 "desired_count": desired_count,
                 "restore_desired_count": desired_count,
-                "tags": _service_tags(tag_response.get("tags")),
+                "tags": self.read_ecs_tags(resource_arn),
             }
 
         raise ValueError("action handler is not code-defined")
