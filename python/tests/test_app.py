@@ -97,7 +97,7 @@ def discard_log(record):
 
 
 class ApplicationTests(unittest.TestCase):
-    def test_checks_only_enabled_mumbai_types_and_never_logs_resource_arns(self) -> None:
+    def test_ignores_unsupported_types_and_never_logs_resource_arns(self) -> None:
         records = []
         dependencies = Dependencies(
             explorer=FakeExplorer(),
@@ -109,8 +109,8 @@ class ApplicationTests(unittest.TestCase):
         result = run_once(dependencies, now=NOW, run_id="run-one")
 
         self.assertEqual(result["checked_count"], 1)
-        self.assertEqual(result["disabled_count"], 1)
-        self.assertEqual(result["disabled_type_counts"], {"s3:bucket": 1})
+        self.assertEqual(result["disabled_count"], 0)
+        self.assertEqual(result["disabled_type_counts"], {})
         self.assertEqual(result["findings_count"], 1)
         self.assertFalse(result["actions_enabled"])
         self.assertEqual(result["mode"], "ENFORCE")
@@ -137,7 +137,7 @@ class ApplicationTests(unittest.TestCase):
         second_finding = next(record for record in records if record["event"] == "finding")
         self.assertTrue(second_finding["grace_elapsed"])
 
-    def test_invalid_protection_configuration_skips_detailed_checks(self) -> None:
+    def test_invalid_protection_configuration_still_reports_without_actions(self) -> None:
         state = FakeState()
         dependencies = Dependencies(
             FakeExplorer(),
@@ -150,7 +150,8 @@ class ApplicationTests(unittest.TestCase):
 
         self.assertFalse(result["protection_config_valid"])
         self.assertEqual(result["protection_config_skip_count"], 1)
-        self.assertEqual(state.items, {})
+        self.assertEqual(len(state.items), 1)
+        self.assertFalse(result["actions_enabled"])
 
     def test_action_waits_for_warning_and_full_grace_period(self) -> None:
         state = FakeState()

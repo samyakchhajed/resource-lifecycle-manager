@@ -1,17 +1,53 @@
-python/build
-terraform/.terraform/
-terraform/build/
+# Python environments, caches, and package output
+.venv/
+venv/
+env/
 __pycache__/
 *.py[cod]
-resource_lifecycle_manager.egg-info/
-backend.hcl
-.env*
-*.auto.tfvars
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+
+# Terraform working directories, state, plans, and crash reports
+.terraform/
 *.tfstate
-*.auto.tfvars.json
 *.tfstate.*
 *.tfplan
-terraform.tfvars
 crash.log
 crash.*.log
-*.txt
+
+# Local backend configuration and deployment variables
+backend.hcl
+*.tfvars
+*.tfvars.json
+
+# Private audit output and recovery records; root .txt documentation stays visible
+/terraform/*.txt
+
+# Local environment files and credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+.aws/
+*.pem
+*.key
+
+# Local editor and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Keep reproducible provider selections and configuration examples in source control
+!.terraform.lock.hcl
+!backend.hcl.example
+!*.tfvars.example
+!*.tfvars.json.example

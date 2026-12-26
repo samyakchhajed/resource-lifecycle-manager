@@ -40,9 +40,10 @@ class ActionExecution:
 class AWSResourceActions:
     """Pre-check, stop, and post-check only the explicitly supported types."""
 
-    def __init__(self, ec2_client: Any, ecs_client: Any) -> None:
+    def __init__(self, ec2_client: Any, ecs_client: Any, autoscaling_client: Any = None) -> None:
         self._ec2 = ec2_client
         self._ecs = ecs_client
+        self._autoscaling = autoscaling_client
 
     def read_ecs_tags(self, resource_arn: str) -> dict[str, str] | None:
         _ecs_service_parts(resource_arn)
@@ -64,7 +65,26 @@ class AWSResourceActions:
             state = instances[0].get("State", {}).get("Name")
             if not isinstance(state, str):
                 raise ValueError("EC2 pre-action check returned no instance state")
+            instance = instances[0]
+            stoppable = instance.get("RootDeviceType") == "ebs"
+            reason = "instance_store_or_unknown_root_device"
+            if instance.get("InstanceLifecycle") == "spot":
+                request_id = instance.get("SpotInstanceRequestId")
+                requests = self._ec2.describe_spot_instance_requests(
+                    SpotInstanceRequestIds=[request_id]
+                ).get("SpotInstanceRequests", []) if request_id else []
+                # Fleet/group members and cancelled requests cannot be stopped manually.
+                request = requests[0] if len(requests) == 1 else {}
+                tags = _service_tags(instance.get("Tags")) or {}
+                fleet_member = any(key in tags for key in (
+                    "aws:ec2:fleet-id", "aws:ec2spot:fleet-request-id"))
+                stoppable = (stoppable and request.get("Type") == "persistent"
+                             and request.get("State") == "active"
+                             and not request.get("LaunchGroup")
+                             and not request.get("AvailabilityZoneGroup") and not fleet_member)
+                reason = "non_stoppable_spot"
             return {
+                "stoppable": stoppable, "skip_reason": None if stoppable else reason,
                 "status": state,
                 "tags": _service_tags(instances[0].get("Tags")),
             }
@@ -84,7 +104,17 @@ class AWSResourceActions:
             status = service.get("status")
             if type(desired_count) is not int or not isinstance(status, str):
                 raise ValueError("ECS pre-action check returned invalid service state")
+            scaling = True  # Unknown scaling configuration must fail closed.
+            if self._autoscaling is not None:
+                scaling = bool(self._autoscaling.describe_scalable_targets(
+                    ServiceNamespace="ecs", ResourceIds=[f"service/{cluster}/{service_name}"],
+                    ScalableDimension="ecs:service:DesiredCount",
+                ).get("ScalableTargets", []))
             return {
+                "stoppable": not scaling,
+                "skip_reason": "autoscaling_configured_or_unknown" if scaling else None,
+                "running_count": service.get("runningCount"),
+                "pending_count": service.get("pendingCount"),
                 "status": status.lower(),
                 "desired_count": desired_count,
                 "restore_desired_count": desired_count,
@@ -102,6 +132,8 @@ class AWSResourceActions:
         before = self.inspect(handler, resource_arn)
         if pre_action_check is not None and not pre_action_check(before):
             return {"status": "precondition_failed"}
+        if before.get("stoppable") is not True:
+            return {"status": "not_actionable"}
         if handler == "ec2-stop":
             if before["status"] == "stopped":
                 return {"status": "completed"}
@@ -121,7 +153,7 @@ class AWSResourceActions:
                 return {"status": "not_actionable"}
             if desired_count == 0:
                 return {
-                    "status": "completed",
+                    "status": "completed" if _already_stopped(handler, before) else "pending",
                     "restore_desired_count": 0,
                 }
 
@@ -132,7 +164,7 @@ class AWSResourceActions:
                 desiredCount=0,
             )
             after = self.inspect(handler, resource_arn)
-            outcome = "completed" if after["desired_count"] == 0 else "pending"
+            outcome = "completed" if _already_stopped(handler, after) else "pending"
             return {
                 "status": outcome,
                 "restore_desired_count": desired_count,
@@ -161,6 +193,7 @@ class ActionRunner:
         attempts_already_made: int,
         on_attempt: Callable[[int], None],
         pre_action_check: Callable[[Mapping[str, Any]], bool] | None = None,
+        on_restore: Callable[[int], None] | None = None,
     ) -> ActionExecution:
         if type(attempts_already_made) is not int or not 0 <= attempts_already_made <= 3:
             raise ValueError("stored action attempt count is invalid")
@@ -194,7 +227,7 @@ class ActionRunner:
             if _is_transitioning(handler, before):
                 return ActionExecution("pending", attempt, _restore_count(before))
             if not _can_stop(handler, before):
-                return ActionExecution("not_actionable", attempt)
+                return ActionExecution("not_actionable", attempt, error_code=before.get("skip_reason"))
             if attempt >= self._max_attempts:
                 return ActionExecution(
                     "failed",
@@ -202,6 +235,8 @@ class ActionRunner:
                     error_code="RetryLimitExceeded",
                 )
 
+            if handler == "ecs-scale-to-zero" and on_restore is not None:
+                on_restore(before["desired_count"])
             attempt += 1
             on_attempt(attempt)
             try:
@@ -282,14 +317,16 @@ def _already_stopped(handler: str, state: Mapping[str, Any]) -> bool:
         return state.get("status") == "stopped"
     return handler == "ecs-scale-to-zero" and (
         state.get("status") == "active" and state.get("desired_count") == 0
+        and state.get("running_count") == 0 and state.get("pending_count") == 0
     )
 
 
 def _can_stop(handler: str, state: Mapping[str, Any]) -> bool:
     if handler == "ec2-stop":
-        return state.get("status") == "running"
+        return state.get("status") == "running" and state.get("stoppable") is True
     return handler == "ecs-scale-to-zero" and (
         state.get("status") == "active"
+        and state.get("stoppable") is True
         and type(state.get("desired_count")) is int
         and state["desired_count"] > 0
     )

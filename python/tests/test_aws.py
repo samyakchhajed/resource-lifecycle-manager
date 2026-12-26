@@ -14,7 +14,7 @@ class FakeResourceExplorerClient:
         self.responses = iter(responses)
         self.requests = []
 
-    def search(self, **request):
+    def list_resources(self, **request):
         self.requests.append(request)
         return next(self.responses)
 
@@ -72,7 +72,7 @@ class FakeRunLockTable:
 
 
 class ResourceExplorerTests(unittest.TestCase):
-    def test_search_paginates_and_normalizes_tag_properties(self) -> None:
+    def test_inventory_paginates_and_normalizes_tag_properties(self) -> None:
         client = FakeResourceExplorerClient([
             {
                 "Resources": [{
@@ -96,7 +96,7 @@ class ResourceExplorerTests(unittest.TestCase):
         self.assertEqual(result.pages, 2)
         self.assertEqual(result.resources[0].resource_type, "ec2:instance")
         self.assertEqual(result.resources[0].tags, {"expiry": "2026-12-10"})
-        self.assertEqual(client.requests[0]["QueryString"], "region:ap-south-1")
+        self.assertEqual(client.requests[0]["Filters"]["FilterString"], "region:ap-south-1")
         self.assertEqual(client.requests[1]["NextToken"], "next")
 
     def test_absent_tag_property_means_visibility_is_unknown(self) -> None:

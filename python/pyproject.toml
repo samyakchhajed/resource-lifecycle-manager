@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "resource-lifecycle-manager"
 version = "0.1.0"
-description = "Mumbai-only AWS resource lifecycle inventory and rules"
+description = "Mumbai AWS lifecycle enforcement with Singapore inventory and daily costs"
 requires-python = ">=3.11"
 dependencies = ["boto3>=1.35,<2"]
 

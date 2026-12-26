@@ -1,8 +1,35 @@
 data "aws_iam_policy_document" "manager" {
   statement {
+    sid       = "InspectInterfaceEndpoints"
+    actions   = ["ec2:DescribeVpcEndpoints"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = ["ap-south-1", "ap-southeast-1"]
+    }
+  }
+
+  statement {
     sid       = "SearchResourceExplorerView"
     actions   = ["resource-explorer-2:Search"]
-    resources = [aws_resourceexplorer2_view.manager.arn]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = ["ap-south-1", "ap-southeast-1"]
+    }
+  }
+
+  statement {
+    sid       = "ReadEcsScalingConfiguration"
+    actions   = ["application-autoscaling:DescribeScalableTargets"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = ["ap-south-1"]
+    }
   }
 
   statement {
@@ -34,7 +61,7 @@ data "aws_iam_policy_document" "manager" {
 
     content {
       sid       = "DescribeEc2InstancesInMumbai"
-      actions   = ["ec2:DescribeInstances"]
+      actions   = ["ec2:DescribeInstances", "ec2:DescribeSpotInstanceRequests"]
       resources = ["*"]
 
       condition {

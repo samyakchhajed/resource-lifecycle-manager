@@ -11,7 +11,6 @@ from typing import Any
 from .rules import Resource
 
 MUMBAI_REGION = "ap-south-1"
-MAX_SEARCH_RESULTS = 1000
 
 
 @dataclass(frozen=True)
@@ -22,56 +21,45 @@ class DiscoveryResult:
 
 
 class ResourceExplorer:
-    def __init__(self, client: Any, view_arn: str) -> None:
+    def __init__(self, client: Any, view_arn: str | None, region: str = MUMBAI_REGION) -> None:
         self._client = client
         self._view_arn = view_arn
+        self._region = region
 
-    def discover(self, max_results: int = MAX_SEARCH_RESULTS) -> DiscoveryResult:
-        if max_results < 1 or max_results > MAX_SEARCH_RESULTS:
-            raise ValueError(f"max_results must be between 1 and {MAX_SEARCH_RESULTS}")
-
-        resources: list[Resource] = []
-        next_token: str | None = None
-        seen_tokens: set[str] = set()
+    def discover(self, max_results: int | None = None) -> DiscoveryResult:
+        if max_results is not None and (type(max_results) is not int or max_results < 1):
+            raise ValueError("inventory limit must be a positive integer")
+        resources, tokens = [], set()
+        request: dict[str, Any] = {
+            "Filters": {"FilterString": f"region:{self._region}"}, "MaxResults": 100,
+        }
+        if self._view_arn:
+            request["ViewArn"] = self._view_arn
         pages = 0
         complete = True
-
         while True:
-            remaining = max_results - len(resources)
-            request: dict[str, object] = {
-                "ViewArn": self._view_arn,
-                "QueryString": f"region:{MUMBAI_REGION}",
-                "MaxResults": remaining,
-            }
-            if next_token is not None:
-                request["NextToken"] = next_token
-
-            response = self._client.search(**request)
+            response = self._client.list_resources(**request)
             pages += 1
-            count = response.get("Count")
+            count = response.get("Count", {})
             if isinstance(count, Mapping) and count.get("Complete") is False:
                 complete = False
-            page_resources = response.get("Resources", [])
-            if not isinstance(page_resources, list):
-                raise ValueError("Resource Explorer returned an invalid Resources value")  # noqa: TRY004
-
-            for item in page_resources:
-                if len(resources) >= max_results:
+            page = response.get("Resources", [])
+            if not isinstance(page, list):
+                raise ValueError("invalid inventory Resources response")
+            for item in page:
+                if max_results is not None and len(resources) >= max_results:
                     complete = False
                     break
                 resources.append(_resource_from_item(item))
-
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-            if len(resources) >= max_results:
-                complete = False
-                break
-            if not isinstance(next_token, str) or next_token in seen_tokens:
-                raise ValueError("Resource Explorer returned an invalid pagination token")
-            seen_tokens.add(next_token)
-
-        return DiscoveryResult(tuple(resources), complete, pages)
+            token = response.get("NextToken")
+            if not token:
+                return DiscoveryResult(tuple(resources), complete, pages)
+            if max_results is not None and len(resources) >= max_results:
+                return DiscoveryResult(tuple(resources), False, pages)
+            if not isinstance(token, str) or token in tokens:
+                raise ValueError("invalid inventory pagination token")
+            tokens.add(token)
+            request["NextToken"] = token
 
 
 class DynamoCatalog:

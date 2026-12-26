@@ -21,8 +21,9 @@ resource "aws_dynamodb_table" "catalog" {
     type = "S"
   }
 
+  # AWS-owned encryption at rest; false does not disable table encryption.
   server_side_encryption {
-    enabled = true
+    enabled = false
   }
 }
 
@@ -37,8 +38,9 @@ resource "aws_dynamodb_table" "state" {
     type = "S"
   }
 
+  # AWS-owned encryption at rest; false does not disable table encryption.
   server_side_encryption {
-    enabled = true
+    enabled = false
   }
 }
 
@@ -69,7 +71,7 @@ data "aws_iam_policy_document" "lambda_trust" {
 
 resource "aws_lambda_function" "manager" {
   function_name    = "rlm-manager"
-  description      = "Mumbai-only resource lifecycle inventory and audit manager."
+  description      = "Mumbai enforcement and Singapore read-only inventory."
   role             = aws_iam_role.manager.arn
   runtime          = "python3.12"
   handler          = "resource_lifecycle_manager.app.lambda_handler"
@@ -126,6 +128,7 @@ resource "aws_dynamodb_table_item" "global_configuration" {
   item = jsonencode({
     config_key = { S = "GLOBAL" }
     mode       = { S = var.manager_mode }
+    regions    = { L = [{ S = "ap-south-1" }, { S = "ap-southeast-1" }] }
     grace_period_hours = {
       N = tostring(var.grace_period_hours)
     }
@@ -162,18 +165,6 @@ resource "aws_dynamodb_table_item" "ecs_service_catalog" {
   })
 }
 
-resource "aws_cloudwatch_log_metric_filter" "completed_run" {
-  name           = "rlm-completed-run"
-  log_group_name = aws_cloudwatch_log_group.manager.name
-  pattern        = "{ $.event = \"run finished\" }"
-
-  metric_transformation {
-    name      = "CompletedRuns"
-    namespace = "ResourceLifecycleManager"
-    value     = "1"
-  }
-}
-
 resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   alarm_name          = "rlm-lambda-errors"
   alarm_description   = "The resource lifecycle manager Lambda reported an invocation error."
@@ -190,20 +181,6 @@ resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   dimensions = {
     FunctionName = aws_lambda_function.manager.function_name
   }
-}
-
-resource "aws_cloudwatch_metric_alarm" "missed_run" {
-  alarm_name          = "rlm-missed-run"
-  alarm_description   = "No completed resource lifecycle manager run was recorded during the alarm period."
-  namespace           = "ResourceLifecycleManager"
-  metric_name         = "CompletedRuns"
-  statistic           = "Sum"
-  period              = var.missed_run_alarm_period_seconds
-  evaluation_periods  = 1
-  threshold           = 1
-  comparison_operator = "LessThanThreshold"
-  treat_missing_data  = "breaching"
-  alarm_actions       = [aws_sns_topic.notifications.arn]
 }
 
 locals {

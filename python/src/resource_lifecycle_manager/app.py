@@ -13,7 +13,7 @@ from typing import Any
 
 from .actions import ActionRunner
 from .aws import DynamoCatalog, DynamoResourceState, ResourceExplorer
-from .rules import CatalogEntry, catalog_entry_from_item, evaluate_resource
+from .rules import CatalogEntry, Finding, catalog_entry_from_item, evaluate_resource
 
 LogWriter = Callable[[Mapping[str, object]], None]
 _ACTIONABLE_FINDINGS = frozenset({
@@ -32,6 +32,10 @@ class Dependencies:
     notifier: Any | None = None
     action_runner: ActionRunner | None = None
     run_lock: Any | None = None
+    regional_factory: Any | None = None
+    action_inspector: Any | None = None
+    region: str = "ap-south-1"
+    endpoint_reader: Any | None = None
     ecs_tag_reader: Callable[[str], Mapping[str, str] | None] | None = None
 
 
@@ -73,7 +77,7 @@ def run_once(
                     })
                 return {"run_id": current_run_id, "status": "skipped"}
 
-        result = _run(dependencies, current_time, current_run_id)
+        result = _run_regions(dependencies, current_time, current_run_id) if dependencies.regional_factory else _run(dependencies, current_time, current_run_id)
         status = "succeeded"
         return result
     except Exception as exc:
@@ -203,6 +207,7 @@ def _run(
     disabled_type_counts: dict[str, int] = {}
     finding_counts: dict[str, int] = {}
     report_findings: list[dict[str, object]] = []
+    inventory: list[dict[str, object]] = []
     resource_states: dict[str, dict[str, Any]] = {}
     action_candidates: list[dict[str, Any]] = []
     checked_count = 0
@@ -210,13 +215,19 @@ def _run(
     protection_config_skip_count = 0
 
     for resource in discovery.resources:
-        if resource.region != "ap-south-1" or resource.service == "iam":
+        if resource.region != dependencies.region or resource.service == "iam":
             continue
         if resource.arn in protected or (
             resource.tags is not None
             and resource.tags.get("project") == "resource-lifecycle-manager"
         ):
             continue
+        if resource.resource_type not in {"ec2:instance", "ecs:service", "ec2:natgateway", "ec2:elastic-ip", "elasticloadbalancing:loadbalancer", "ec2:vpc-endpoint"}:
+            continue
+        if resource.resource_type == "ec2:vpc-endpoint":
+            # Gateway endpoints are free; only confirmed interface endpoints qualify.
+            if dependencies.endpoint_reader is None or not dependencies.endpoint_reader(resource.arn, resource.region):
+                continue
         type_counts[resource.resource_type] = type_counts.get(resource.resource_type, 0) + 1
 
         entry = catalog.get(resource.resource_type)
@@ -225,10 +236,9 @@ def _run(
             disabled_type_counts[resource.resource_type] = (
                 disabled_type_counts.get(resource.resource_type, 0) + 1
             )
-            continue
+            entry = CatalogEntry(resource.resource_type, True)
         if not protection_config_valid:
             protection_config_skip_count += 1
-            continue
 
         if (
             resource.resource_type == "ecs:service"
@@ -251,7 +261,25 @@ def _run(
 
         state = dependencies.state.get(resource.arn) or {}
         first_seen_at = _stored_datetime(state.get("first_seen_at"), now) or now
-        findings = evaluate_resource(resource, entry, first_seen_at, now)
+        findings = (evaluate_resource(resource, entry, first_seen_at, now)
+                    if resource.resource_type in {"ec2:instance", "ecs:service"}
+                    else [Finding("chargeable_resource")])
+        inventory.append({
+            "resource_arn": resource.arn, "resource_type": resource.resource_type,
+            "service": resource.service, "region": resource.region,
+            "expiry": (resource.tags or {}).get("expiry", "missing") if resource.tags is not None else "unknown",
+            "age_days": max(0, (now - first_seen_at).days),
+            "age_source": "first_seen_estimate", "codes": [f.code for f in findings],
+        })
+        eligible_action = True
+        if dependencies.region == "ap-south-1" and entry.action_handler and dependencies.action_inspector:
+            try:
+                inspection = dependencies.action_inspector(entry.action_handler, resource.arn)
+                eligible_action = inspection.get("stoppable") is True
+                inventory[-1]["action_note"] = inspection.get("skip_reason") or "eligible; warning/grace gates still apply"
+            except Exception as exc:
+                eligible_action = False
+                inventory[-1]["action_note"] = f"report-only: eligibility unknown ({type(exc).__name__})"
         previous_findings = state.get("findings", {})
         if not isinstance(previous_findings, Mapping):
             previous_findings = {}
@@ -341,8 +369,10 @@ def _run(
         resource_states[resource.arn] = resource_state
 
         if (
-            mode == "ENFORCE"
+            dependencies.region == "ap-south-1"
+            and mode == "ENFORCE"
             and mode_valid
+            and eligible_action
             and entry.actions_enabled
             and entry.action_handler is not None
             and action_codes
@@ -410,6 +440,8 @@ def _run(
     report: dict[str, Any] = {
         "run_id": run_id,
         "status": "findings" if finding_counts else "completed",
+        "region": dependencies.region,
+        "inventory": inventory,
         "summary": summary,
         "findings": report_findings,
         "actions": [],
@@ -593,19 +625,26 @@ def _execute_candidate(
             current_findings.issubset(_ACTIONABLE_FINDINGS)
         )
 
+    def save_restore(count):
+        if "restore_desired_count" not in pending:
+            pending["restore_desired_count"] = count
+            dependencies.state.put(arn, resource_state)
+
     assert dependencies.action_runner is not None
+    restore_options = {"on_restore": save_restore} if candidate["handler"] == "ecs-scale-to-zero" else {}
     execution = dependencies.action_runner.run(
         candidate["handler"],
         arn,
         candidate["attempts"],
         persist_attempt,
         pre_action_check=recheck_current_rules,
+        **restore_options,
     )
     pending["status"] = execution.status
     pending["attempts"] = execution.attempts
     pending["updated_at"] = now.isoformat()
     pending["retryable"] = execution.retryable
-    if execution.restore_desired_count is not None:
+    if execution.restore_desired_count is not None and "restore_desired_count" not in pending:
         pending["restore_desired_count"] = execution.restore_desired_count
     if execution.error_code:
         pending["error_code"] = execution.error_code
@@ -616,7 +655,7 @@ def _execute_candidate(
         "status": execution.status,
         "attempts": execution.attempts,
         "error_code": execution.error_code,
-        "restore_desired_count": execution.restore_desired_count,
+        "restore_desired_count": pending.get("restore_desired_count"),
         "run_id": run_id,
     }
 
@@ -713,7 +752,7 @@ def _create_dependencies() -> Dependencies:
     action_client_config = Config(retries={"total_max_attempts": 1})
     ec2_client = boto3.client("ec2", region_name=region, config=action_client_config)
     ecs_client = boto3.client("ecs", region_name=region, config=action_client_config)
-    resource_actions = AWSResourceActions(ec2_client, ecs_client)
+    resource_actions = AWSResourceActions(ec2_client, ecs_client, boto3.client("application-autoscaling", region_name=region))
 
     return Dependencies(
         explorer=ResourceExplorer(explorer_client, view_arn),
@@ -724,6 +763,16 @@ def _create_dependencies() -> Dependencies:
         action_runner=ActionRunner(resource_actions),
         run_lock=state_adapter,
         ecs_tag_reader=resource_actions.read_ecs_tags,
+        regional_factory=lambda target: ResourceExplorer(
+            boto3.client("resource-explorer-2", region_name=target),
+            view_arn if target == region else None, region=target,
+        ),
+        action_inspector=resource_actions.inspect,
+        endpoint_reader=lambda arn, target: any(
+            item.get("VpcEndpointType") == "Interface" and item.get("State") != "deleted"
+            for item in boto3.client("ec2", region_name=target).describe_vpc_endpoints(
+                VpcEndpointIds=[arn.rsplit("/", 1)[-1]]).get("VpcEndpoints", [])
+        ),
     )
 
 
@@ -736,3 +785,46 @@ def _required_environment(name: str) -> str:
 
 def _write_json_log(record: Mapping[str, object]) -> None:
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
+
+
+class _LoadedCatalog:
+    def __init__(self, items):
+        self.items = items
+
+    def load_items(self):
+        return self.items
+
+
+def _run_regions(dependencies, now, run_id):
+    items = dependencies.catalog.load_items()
+    settings = next((item for item in items if item.get("config_key") == "GLOBAL"), {})
+    regions = settings.get("regions")
+    if (not isinstance(regions, list) or not regions
+            or any(not isinstance(r, str) or r not in {"ap-south-1", "ap-southeast-1"} for r in regions)
+            or len(set(regions)) != len(regions)):
+        raise ValueError("GLOBAL.regions must contain unique Mumbai/Singapore region names")
+
+    results, errors = {}, []
+    # Mumbai first, before any potentially failing Singapore calls.
+    for region in sorted(regions):
+        regional_items = [dict(item) for item in items]
+        for item in regional_items:
+            if item.get("config_key") == "GLOBAL" and region != "ap-south-1":
+                item["mode"] = "AUDIT_ONLY"
+        try:
+            regional = replace(dependencies,
+                explorer=dependencies.regional_factory(region),
+                catalog=_LoadedCatalog(regional_items), region=region,
+                action_runner=dependencies.action_runner if region == "ap-south-1" else None,
+                ecs_tag_reader=dependencies.ecs_tag_reader if region == "ap-south-1" else None,
+                action_inspector=dependencies.action_inspector if region == "ap-south-1" else None,
+                regional_factory=None)
+            results[region] = _run(regional, now, run_id)
+            if not results[region]["complete"]:
+                errors.append({"resource_type": region, "error_code": "IncompleteInventory"})
+        except Exception as exc:
+            errors.append({"resource_type": region, "error_code": type(exc).__name__})
+            dependencies.log({"event": "regional sweep failed", "region": region, "error_type": type(exc).__name__})
+    if dependencies.notifier is not None and errors:
+        dependencies.notifier.send({"run_id": run_id, "status": "coverage failure", "errors": errors})
+    return {"run_id": run_id, "regions": results, "errors": errors}

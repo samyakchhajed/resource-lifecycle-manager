@@ -21,13 +21,18 @@ class FakeEC2:
         del request
         return {
             "Reservations": [{
-                "Instances": [{"State": {"Name": self.state}, "Tags": []}],
+                "Instances": [{"State": {"Name": self.state}, "RootDeviceType": "ebs", "Tags": []}],
             }],
         }
 
     def stop_instances(self, **request):
         self.stop_calls.append(request)
         self.state = "stopped"
+
+
+class FakeScaling:
+    def describe_scalable_targets(self, **request):
+        return {"ScalableTargets": []}
 
 
 class FakeECS:
@@ -41,6 +46,7 @@ class FakeECS:
             "services": [{
                 "status": "ACTIVE",
                 "desiredCount": self.desired_count,
+                "runningCount": self.desired_count, "pendingCount": 0,
             }],
             "failures": [],
         }
@@ -61,7 +67,7 @@ class FakeRetryableActions:
 
     def inspect(self, handler, resource_arn):
         del handler, resource_arn
-        return {"status": "running"}
+        return {"status": "running", "stoppable": True}
 
     def stop(self, handler, resource_arn, pre_action_check=None):
         del handler, resource_arn, pre_action_check
@@ -124,7 +130,7 @@ class ActionTests(unittest.TestCase):
 
     def test_ecs_scale_to_zero_records_previous_desired_count(self):
         ecs = FakeECS(desired_count=4)
-        actions = AWSResourceActions(FakeEC2(), ecs)
+        actions = AWSResourceActions(FakeEC2(), ecs, FakeScaling())
         runner = ActionRunner(actions, sleep=no_sleep)
 
         result = runner.run(

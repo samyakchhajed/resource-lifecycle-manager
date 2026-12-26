@@ -1,66 +1,62 @@
-# Resource Lifecycle Manager
+# resource-lifecycle-manager
 
-A serverless AWS resource governance and lifecycle platform built in Mumbai (`ap-south-1`). It uses **Resource Explorer discovery**, **DynamoDB-driven catalog and run state**, **SNS email reporting**, and reversible EC2/ECS lifecycle actions without deleting resources. For ECS services, it retrieves service tags through the ECS API when Resource Explorer omits them.
+A serverless AWS lifecycle audit platform built with **Python**, **Terraform**, **Resource Explorer**, **DynamoDB**, and **SNS**. One scheduled Lambda in Mumbai checks supported resources in Mumbai and Singapore, tracks lifecycle findings, and sends concise notifications. Enforcement remains disabled.
 
-> **Project Status (December 11, 2026):** The planned project scope is complete. The deployed Lambda reports `ENFORCE` with a one-hour grace period. Disposable-resource tests confirmed that EC2 stopped and the ECS service scaled to zero. EventBridge trigger metrics were also observed.
+> **Related Documentation:** [README.md](README.md) | [DEVELOPMENT_AND_DEPLOYMENT.md](DEVELOPMENT_AND_DEPLOYMENT.md) | [DESIGN_DECISIONS.md](DESIGN_DECISIONS.md) 
+
+> **Project Status:** *DEPLOYED IN AUDIT MODE*  
+> Terraform apply succeeded. Mumbai actions are disabled; Singapore is report-only. The recorded local suite has 54 passing tests.
 
 ---
 
-## Architecture Overview
+## 1. Current scope
+
+One daily Lambda in Mumbai checks Mumbai (`ap-south-1`) and Singapore (`ap-southeast-1`). Both currently run in audit mode; Singapore is always report-only. No resources are stopped or deleted in this configuration.
+
+- EC2 instances and ECS services: missing, invalid or expired expiry tags and configured age limits. Running-state checks used for enforcement do not turn discovery into proof that every listed workload is running.
+- Chargeable networking: NAT gateways, allocated Elastic IP addresses, load balancers, and confirmed interface VPC endpoints. Presence is a potential-charge warning, not proof of a bill or idle usage.
+- VPCs, subnets, route tables, security groups, gateway endpoints and unrelated resource types do not generate presence-only findings.
+- Cost Explorer is not called. No dollar amounts, daily cost reports, resource-level billing, Compute Optimizer or weekly digest.
+- New findings and failures generate concise SNS notifications. Finding receipts suppress duplicates. Run summaries and findings go to CloudWatch; full resource ARNs are not written to logs.
+
+---
+
+## 2. Regions
+
+`GLOBAL.regions` defaults to `["ap-south-1", "ap-southeast-1"]`; only these region names are currently accepted. Adding another requires discovery setup, application validation, regional read IAM, tests and a Terraform-managed catalog update. Follow [Add a Region](DEVELOPMENT_AND_DEPLOYMENT.md#6-add-a-region) for the ordered steps. Every non-Mumbai region remains report-only.
+
+---
+
+## 3. Architecture and project structure
 
 ```text
-TRIGGER:
-  Amazon EventBridge (rlm-schedule, rate(1 day))
-         │
-         ▼
-CONTROL-PLANE (DISCOVERY, EVALUATION & STATE):
-  AWS Lambda (rlm-manager, Python)
-         │
-         ├──► AWS Resource Explorer (rlm-mumbai-view) ──► Discovers Mumbai resources
-         │
-         ├──► Amazon DynamoDB (rlm-catalog & rlm-state) ──► Catalog rules & run lease
-         │
-         └──► Amazon SNS (rlm-notifications) ──► Email findings & run reports
-
-OBSERVABILITY:
-  CloudWatch Logs (/aws/lambda/rlm-manager) & Alarms (rlm-lambda-errors, rlm-missed-run)
+EventBridge daily schedule [Mumbai]
+  -> Lambda rlm-manager [Mumbai]
+      -> DynamoDB rlm-catalog + rlm-state [Mumbai]
+      -> Resource Explorer [Mumbai and Singapore]
+      -> targeted safety and interface-endpoint reads
+      -> SNS + CloudWatch [Mumbai]
 ```
 
-The scheduled EventBridge rule invokes a single Python Lambda (`rlm-manager`), which reads its resource-type catalog and run state from DynamoDB, discovers resources through Resource Explorer, and publishes reports through SNS. Terraform manages the application infrastructure; the S3 state bucket is created separately and uses S3-native state locking.
+| Source | Responsibility |
+| :--- | :--- |
+| `app.py` | Run lease, regional orchestration, supported-type selection and action gates. |
+| `aws.py` | Resource Explorer and DynamoDB adapters. |
+| `rules.py` | Expiry, finite keep exceptions and first-seen age rules. |
+| `actions.py` | EC2/ECS eligibility, bounded attempts and transition verification. |
+| `notifications.py` | Deterministic, redacted SNS email formatting and message splitting. |
+| `terraform/` | Mumbai infrastructure, catalog entries, regional read IAM and optional Mumbai action IAM. |
 
 ---
 
-## Core Capabilities & Engineering Highlights
+## 4. Safety and operating limits
 
-- **Resource Explorer Discovery:** Discovers supported AWS resources in Mumbai (`ap-south-1`) through the `rlm-mumbai-view` Resource Explorer view.
-- **Catalog-Driven Evaluation:** Summarizes all discovered resource types and performs detailed expiry and age checks only for catalog-enabled types in `rlm-catalog`.
-- **ECS Tag Fallback:** Reads ECS service tags through `ecs:ListTagsForResource` when Resource Explorer does not return them.
-- **Structured Reporting & Observability:** Reports findings and run failures through structured CloudWatch Logs (`/aws/lambda/rlm-manager`) and SNS email notifications (`rlm-notifications`), monitored by `rlm-lambda-errors` and `rlm-missed-run` alarms.
-- **Default Enforcement for Supported Types:** Terraform defaults to `ENFORCE` and enables the EC2 stop and ECS scale-to-zero handlers. `AUDIT_ONLY` remains available as an explicit override.
-- **Runtime Safety Gates:** Actions require a confirmed actionable finding, a successful SNS warning publish, the one-hour grace period, a later run, a complete inventory, protection checks, and an available per-run action-limit allowance.
-- **Reversible Actions Only:** EC2 instances can be stopped and ECS services scaled to zero. No delete actions are implemented.
+Warning delivery, grace period, protected resources, complete inventory, live eligibility and the action cap guard optional enforcement. A conditional DynamoDB lease prevents overlapping runs. Non-stoppable Spot instances remain report-only. ECS completion requires task verification, not only desired count zero. No automatic deletion or scheduled restoration is provided.
+
+A valid finite keep exception requires `keep=true`, `keep-reason` and future `keep-until`; it does not suppress the independent configured age check. See [Design Decisions](DESIGN_DECISIONS.md) for the retained rationale and one consolidated decision explaining the removed expansion.
 
 ---
 
-## Verified Results & Current Scope
+## 5. Validation
 
-| Run | Result |
-|---|---|
-| **Initial manual run** | Discovered 72 resources; no configured types were checked and no findings were produced. |
-| **Untagged EC2 test** | Discovered 75 resources, checked one EC2 instance, and reported `missing_expiry`. The email arrived; no action was attempted. |
-| **Enforcement-mode checks** | Discovered 81 resources and checked the EC2 instance and ECS service. The first run reported ECS tag visibility as unknown; after the ECS tag-lookup update, both resources reported `missing_expiry`. Both runs attempted zero actions because the grace period had not elapsed. |
-| **One-hour enforcement test** | EC2 stopped after the warning grace. In a subsequent test, the ECS service successfully scaled to zero. |
-
-- **Verified:** Inventory discovery, EC2 and ECS expiry checks, ECS tag fallback, the one-hour grace period, both live lifecycle actions, EventBridge trigger metrics, SNS email delivery, and both CloudWatch alarms.
-- **Completion:** Both supported action handlers have been tested with disposable resources. The project is complete for its current Mumbai-only scope.
-
-Evidence: [enforcement run CloudWatch log](./screenshots/enforcement-run-cloudwatch-log.png) and [enforcement action-result email](./screenshots/enforcement-run-email-report.png). The ECS action was confirmed by the operator; no additional screenshot was taken.
-
----
-
-## Project Files
-
-- `python/` — Lambda source and unit tests.
-- `terraform/` — AWS infrastructure configuration.
-- [DEVELOPMENT_AND_DEPLOYMENT.md](./DEVELOPMENT_AND_DEPLOYMENT.md) — build, deployment, and verification record.
-- [DESIGN_DECISIONS.md](./DESIGN_DECISIONS.md) — selected and rejected design choices.
+The project has demonstrated discovery, expiry findings, ECS tag fallback, SNS reporting, warning/grace behavior and disposable EC2 stop/ECS scale-to-zero actions. Terraform deployment succeeded. The current deployment intentionally keeps actions disabled; fresh output from the latest deployed package has not been independently reviewed. No savings or exact resource costs are claimed.

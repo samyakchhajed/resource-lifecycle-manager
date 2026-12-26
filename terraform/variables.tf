@@ -11,9 +11,9 @@ variable "schedule_expression" {
 }
 
 variable "manager_mode" {
-  description = "Global enforcement mode. Defaults to ENFORCE; use AUDIT_ONLY to suppress actions."
+  description = "Global enforcement mode. Defaults to AUDIT_ONLY to suppress actions."
   type        = string
-  default     = "ENFORCE"
+  default     = "AUDIT_ONLY"
 
   validation {
     condition     = contains(["AUDIT_ONLY", "ENFORCE"], var.manager_mode)
@@ -43,21 +43,10 @@ variable "max_actions_per_run" {
   }
 }
 
-variable "missed_run_alarm_period_seconds" {
-  description = "Alarm period for completed-run monitoring; align it with the schedule cadence."
-  type        = number
-  default     = 86400
-
-  validation {
-    condition     = var.missed_run_alarm_period_seconds >= 60 && var.missed_run_alarm_period_seconds <= 86400 && var.missed_run_alarm_period_seconds % 60 == 0
-    error_message = "missed_run_alarm_period_seconds must be a multiple of 60 from 60 through 86400."
-  }
-}
-
 variable "log_retention_days" {
   description = "CloudWatch Logs retention period for the Lambda."
   type        = number
-  default     = 30
+  default     = 7
 
   validation {
     condition     = var.log_retention_days >= 1 && floor(var.log_retention_days) == var.log_retention_days
@@ -68,7 +57,7 @@ variable "log_retention_days" {
 variable "enable_ec2_stop_actions" {
   description = "Enable the EC2 catalog action and its IAM permissions."
   type        = bool
-  default     = true
+  default     = false
 
   validation {
     condition     = !var.enable_ec2_stop_actions || var.manager_mode == "ENFORCE"
@@ -79,7 +68,7 @@ variable "enable_ec2_stop_actions" {
 variable "enable_ecs_stop_actions" {
   description = "Enable the ECS catalog action and its IAM permissions."
   type        = bool
-  default     = true
+  default     = false
 
   validation {
     condition     = !var.enable_ecs_stop_actions || var.manager_mode == "ENFORCE"
